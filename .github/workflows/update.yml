@@ -1,6 +1,7 @@
 name: Update stores
 
-# Append the newest GoMOFS cycles to the Icechunk stores and replace their forecast tail.
+# Append the newest GoMOFS cycles to the Icechunk stores, replace their forecast tail and drop the
+# oldest steps before NOAA deletes their files.
 # Best-effort by design: every run diffs the store against NOAA's bucket and does only the
 # missing work, so a failed or skipped run needs no retry. Every run also writes the store status
 # to the step summary and re-enables this workflow so GitHub's 60-day inactivity rule never
@@ -67,6 +68,11 @@ jobs:
 
       - name: Append new cycles
         run: gomofs update ${{ matrix.variant }}
+
+      # NOAA deletes its oldest files about a day a day; drop those steps before that happens.
+      - name: Trim expiring steps
+        if: always()
+        run: gomofs trim ${{ matrix.variant }}
 
       # Runs even after a failed update so the summary still shows where the store stands.
       - name: Store status
