@@ -1,6 +1,7 @@
 """Keep the GoMOFS monotonic-time Icechunk stores up to date.
 
     gomofs update 3d            # append new cycles + replace the forecast tail
+    gomofs trim 3d              # drop the oldest steps before NOAA deletes their files
     gomofs status 3d --format markdown
 
 Every command reads the store's state, diffs it against the NOAA bucket and does only the
@@ -12,6 +13,10 @@ Every cycle contributes its nowcast files (they tile the timeline without overla
 cycle also contributes its forecast.  An update trims the previous forecast tail (everything
 after the previous newest cycle time) and appends the new cycles, so the store always ends with
 the latest forecast.  The newest cycle time is kept in the root group attribute ``last_cycle``.
+
+NOAA deletes its oldest files about a day a day, so a trim drops the steps older than
+``KEEP_DAYS`` from the front of the store.  Every array along ``time`` has one step per chunk, so
+this only moves chunk references (``Session.shift_array``) and shrinks the arrays.
 """
 import argparse
 import datetime as dt
@@ -26,7 +31,7 @@ from . import common as g
 
 FORECAST_WAIT = dt.timedelta(hours=12)      # an incomplete newest cycle this young is still uploading
 RETENTION_DAYS = 735                        # NOAA deleted the 2024-11-07 18Z files on 2026-11-12
-WARN_DAYS = 715                             # warn when the oldest step is this old (~20 d before deletions)
+KEEP_DAYS = 730                             # trim drops steps older than this (~5 d before deletions)
 
 
 def _store_name(variant):
@@ -99,6 +104,39 @@ def update(args):
     return 0
 
 
+def trim(args):
+    name = _store_name(args.variant)
+    repo = g.open_repo(name, args.store_path)
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    last = dt.datetime.fromisoformat(root.attrs["last_cycle"])
+    before = args.before or _now() - dt.timedelta(days=KEEP_DAYS)
+    if before > last:
+        raise SystemExit(f"refusing to trim up to {before:%Y-%m-%d %H}Z: past the newest cycle {last:%Y-%m-%d %H}Z")
+    times = xr.open_zarr(session.store, consolidated=False, chunks=None).time.values
+    drop = int(np.searchsorted(times, np.datetime64(before), side="left"))
+    if drop == 0:
+        print(f"{name}: nothing to trim (first valid time {pd.Timestamp(times[0]):%Y-%m-%d %H}Z)")
+        return 0
+    for path, arr in root.arrays():
+        dims = arr.metadata.dimension_names or ()
+        if "time" not in dims:
+            continue
+        if arr.chunks[dims.index("time")] != 1:     # a shift moves whole chunks
+            raise SystemExit(f"{path}: time chunk size {arr.chunks[dims.index('time')]}, need 1")
+        offset = [0] * arr.ndim
+        offset[dims.index("time")] = -drop
+        session.shift_array(f"/{path}", offset)
+        shape = list(arr.shape)
+        shape[dims.index("time")] -= drop
+        arr.resize(tuple(shape))
+    first = pd.Timestamp(times[drop])
+    snap = session.commit(f"series {args.variant}: trim {drop} steps, first valid time {first:%Y-%m-%d %H}Z")
+    print(f"{name}: trimmed {drop} steps, first valid time now {first:%Y-%m-%d %H}Z")
+    print("committed", snap)
+    return 0
+
+
 def _probe(ds, index):
     """True if the first science array can be read at ``index`` (its source file still exists)."""
     try:
@@ -130,9 +168,9 @@ def status(args):
     ]
     problems = []
     if first_ok is not True:
-        problems.append("the oldest step's source file is gone: rebuild the store with a later start")
-    elif oldest_age >= WARN_DAYS:
-        problems.append(f"the oldest step is {oldest_age} d old: NOAA's deletions are close; rebuild soon")
+        problems.append("the oldest step's source file is gone: run `gomofs trim` (or trim with a later `--before`)")
+    elif oldest_age > KEEP_DAYS:
+        problems.append(f"the oldest step is {oldest_age} d old: the trim is not keeping up with NOAA's deletions")
     if lag > 24:
         problems.append(f"no new cycle stored for {lag:.0f} h")
     if args.format == "markdown":
@@ -153,7 +191,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="gomofs", description=__doc__,
                                  formatter_class=argparse.RawTextHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for cmd, fn in (("update", update), ("status", status)):
+    for cmd, fn in (("update", update), ("trim", trim), ("status", status)):
         p = sub.add_parser(cmd)
         p.add_argument("variant", choices=g.FAMILIES)
         p.add_argument("--store-path", help="local directory holding the stores (default: S3 from GOMOFS_S3_*)")
@@ -161,6 +199,9 @@ def main(argv=None):
         if cmd == "update":
             p.add_argument("--end", type=dt.date.fromisoformat, default=None, help="last day to look at (default today, UTC)")
             p.add_argument("--batch", type=int, default=400, help="files per commit")
+        elif cmd == "trim":
+            p.add_argument("--before", type=dt.datetime.fromisoformat, default=None,
+                           help=f"drop steps valid before this time (default {KEEP_DAYS} d ago, UTC)")
         else:
             p.add_argument("--format", choices=("text", "markdown"), default="text")
     args = ap.parse_args(argv)

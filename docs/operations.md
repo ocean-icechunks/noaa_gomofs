@@ -11,6 +11,8 @@ production while a run is active.
 trims the previous forecast tail and appends the newest cycle's forecast. A newest cycle whose forecast
 is still arriving (fewer files than expected and younger than 12 h) waits for the next run, otherwise its
 forecast tail would never be added. A missing cycle is reported as a warning (a hole), not an error.
+`trim`: drops the steps older than 730 days from the front of the store (see below); `--before`
+sets another cutoff.
 `status`: steps, time range, forecast-tail length, whether the oldest and newest steps can still be read.
 
 ## Rolling archive (read this)
@@ -18,12 +20,17 @@ forecast tail would never be added. A missing cycle is reported as a warning (a 
 NOAA deletes the oldest GoMOFS files about a day a day (the 2024-11-07 18Z files vanished on
 2026-11-12, ~735 days). The stores reference those files, so the front of each store dies. Mitigation:
 
-- each build starts about 30 days after the oldest surviving cycle;
-- `status` fails when the oldest step can no longer be read and warns from 715 days;
-- the static grid variables are taken from the newest file at build time, not the oldest;
-- the stores must be rebuilt (about 14 min for 3d, 1-2 h for 2d, with the AWS Lambda backfill in
-  `noaa-gomofs-virtualizarr-data-pipelines`) before the warning becomes a failure. **A rebuild is
-  not automated yet.**
+- every run trims the steps older than 730 days (`gomofs trim`), ~5 days before NOAA deletes their
+  files. Every array along `time` holds one step per chunk, so the trim only shifts chunk references
+  (`Session.shift_array`) and shrinks the arrays: no data is read or rewritten, and older snapshots
+  keep the full range (their oldest steps unreadable once NOAA deletes them);
+- `status` fails when the oldest step can no longer be read and warns when it is older than 730 days
+  (the trim is not running or not keeping up);
+- the static grid variables are taken from the newest file at build time, not the oldest, so they
+  survive the trim.
+
+A rebuild (about 14 min for 3d, 1-2 h for 2d, with the AWS Lambda backfill in
+`noaa-gomofs-virtualizarr-data-pipelines`) is only needed if the store layout changes.
 
 ## Credentials (one-time setup)
 
